@@ -37,8 +37,17 @@ poll mode). Digests are recognized and never re-tunneled (echo-loop safe).
 
 - `GET /tunnel/config` — current config incl. shared secret (admin token)
 - `POST /tunnel/config` — `{enabled, peer, token, tag, peer_tag,
-  flush_interval_secs, max_msgs, max_posts, rf_gap_secs, mode}`; omitted
-  fields keep current values; `enabled:false` disables and un-persists.
+  flush_interval_secs, max_msgs, max_posts, rf_gap_secs, mode, chan,
+  local_chan, peer_chan}`; omitted fields keep current values; `enabled:false`
+  disables and un-persists.
+- **Room names are per den.** `local_chan` is this den's mesh room and
+  `peer_chan` is the far den's name for it; `chan` is the legacy alias that
+  fills both when they are absent. Text leaving a den is tagged with its
+  `local_chan`; on ingest any non-post channel is re-filed as the receiver's
+  `local_chan` (never trust a peer's name on air). The tunnel loop pushes
+  `(peer_chan, local_chan)` into `MediaManager::set_tunnel_rooms` each tick,
+  and that mapping wins over the forwarder pair in `peer_chan`, so tunneled
+  clips land in the local room even when the forwarder is off.
 - `GET /tunnel/status` (no admin token), `POST /tunnel/flush` (admin).
 - Peer routes `/tunnel/ingest`, `/tunnel/peek` auth via `X-Tunnel-Token`,
   outside the admin-token middleware.

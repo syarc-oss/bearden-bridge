@@ -26,6 +26,16 @@ fn env_or(key: &str, default: &str) -> String {
     std::env::var(key).unwrap_or_else(|_| default.to_string())
 }
 
+fn panic_message(payload: &(dyn std::any::Any + Send)) -> String {
+    if let Some(s) = payload.downcast_ref::<&str>() {
+        (*s).to_string()
+    } else if let Some(s) = payload.downcast_ref::<String>() {
+        s.clone()
+    } else {
+        "unknown panic".to_string()
+    }
+}
+
 #[tokio::main]
 async fn main() -> Result<()> {
     let port_path = env_or("BEARDEN_PORT", DEFAULT_PORT);
@@ -77,6 +87,7 @@ async fn main() -> Result<()> {
     let egress = backends::Egress {
         store: store.clone(),
         serial: link.clone(),
+        media: media_mgr.clone(),
     };
 
     // mesh -> backends fan-out: every backend subscribes its own receiver.
@@ -94,17 +105,52 @@ async fn main() -> Result<()> {
         eprintln!(
             "bearden: forwarding {} ({} -> {}, pace {}ms)",
             if cfg.enabled { "ENABLED" } else { "configured but disabled" },
-            forward::CH_WORDS[cfg.in_idx as usize],
-            forward::CH_WORDS[cfg.out_idx as usize],
-            cfg.pace_ms
+            cfg.in_ch, cfg.out_ch, cfg.pace_ms
         );
         let f = fwd.clone();
         let f2 = fwd.clone();
         let media_for_hook = media_mgr.clone();
-        media_for_hook.set_complete_hook(Box::new(move |sid, kind, mode, buf, chan| {
+        media_for_hook.add_complete_hook(Box::new(move |sid, kind, mode, buf, chan| {
             f2.on_clip_complete(sid, kind, mode, buf, chan);
         }));
         std::thread::spawn(move || f.run());
+    }
+
+    // Completed voice clips -> decode to WAV -> broadcast to chat backends
+    // (Matrix m.audio, XMPP notice). Small clips (<400B) are the known
+    // phone "companion" junk twins; keep them out of the chat rooms.
+    {
+        let tx = ev_tx.clone();
+        media_mgr.add_complete_hook(Box::new(move |sid, kind, mode, buf, _chan| {
+            if kind != "voice" || crate::media::c2_mode_name(mode).is_none() || buf.len() < 400 {
+                return;
+            }
+            let tx = tx.clone();
+            let sid = sid.to_string();
+            let buf = buf.to_vec();
+            std::thread::spawn(move || {
+                let Some(wav) = crate::media::decode_c2_wav(&buf, mode) else {
+                    eprintln!("[chat media] decode failed for clip {sid} mode {mode}");
+                    return;
+                };
+                let dur = (buf.len() as u64 * 8 / 1200).max(1);
+                let payload = serde_json::json!({
+                    "sid": sid,
+                    "mode": mode,
+                    "dur_secs": dur,
+                    "wav_b64": crate::media::b64_encode(&wav),
+                });
+                let _ = tx.send(crate::events::RoomEvent {
+                    kind: crate::events::RoomEventKind::Clip,
+                    key: "mesh".into(),
+                    ts: std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map(|d| d.as_secs())
+                        .unwrap_or(0),
+                    text: payload.to_string(),
+                });
+            });
+        }));
     }
 
     // Serial reader is blocking; run it on a dedicated thread.
@@ -129,7 +175,8 @@ async fn main() -> Result<()> {
         inbound: ev_tx.subscribe(),
         cmd_rx: cmd_rx.resubscribe(),
     }));
-    if let Some(cfg) = xmpp_backend::XmppBackend::from_env() {
+    let xmpp_on = store.get_config("svc_xmpp").as_deref() != Some("0");
+    if let Some(cfg) = xmpp_backend::XmppBackend::from_env().filter(|_| xmpp_on) {
         println!("bearden-bridge: xmpp backend enabled as {}", cfg.jid);
         let egress2 = egress.clone();
         let ev2 = ev_tx.subscribe();
@@ -149,7 +196,8 @@ async fn main() -> Result<()> {
         });
     }
 
-    if let Some(cfg) = matrix_backend::MatrixBackend::from_env() {
+    let matrix_on = store.get_config("svc_matrix").as_deref() != Some("0");
+    if let Some(cfg) = matrix_backend::MatrixBackend::from_env().filter(|_| matrix_on) {
         println!(
             "bearden-bridge: matrix backend enabled as {} on {}",
             cfg.user, cfg.homeserver
@@ -180,7 +228,7 @@ async fn main() -> Result<()> {
     // BEARDEN_TUNNEL_* env and silently re-enable a tunnel the admin
     // turned off. The backend task always runs and idles while cfg is None.
     let initial_cfg = match store.get_config("tunnel") {
-        Some(s) if s.contains("\"disabled\":true") => None,
+        Some(s) if s.contains("\"disabled\":true") && !s.contains("\"peer\"") => None,
         Some(s) => serde_json::from_str::<serde_json::Value>(&s)
             .ok()
             .and_then(|v| tunnel_backend::TunnelConfig::from_json(&v).ok()),
@@ -193,6 +241,9 @@ async fn main() -> Result<()> {
             cfg.tag,
             cfg.flush_interval.as_secs()
         );
+        if !cfg.text_enabled {
+            println!("bearden-bridge: tunnel TEXT sync is disabled (media relay only)");
+        }
     }
     let tunnel_cfg = tunnel_backend::shared_cfg(initial_cfg);
     {
@@ -203,12 +254,20 @@ async fn main() -> Result<()> {
         tokio::spawn(async move {
             loop {
                 let tb: Box<dyn Backend> = Box::new(tunnel_backend::TunnelBackend { cfg: shared.clone() });
-                if let Err(e) = tb.run(backends::BackendCtx {
+                let run = std::panic::AssertUnwindSafe(tb.run(backends::BackendCtx {
                     egress: egress4.clone(),
                     inbound: ev4.resubscribe(),
                     cmd_rx: cmd4.resubscribe(),
-                }).await {
-                    eprintln!("[tunnel backend] died: {e}");
+                }));
+                let outcome = futures::FutureExt::catch_unwind(run).await;
+                let problem = match &outcome {
+                    Ok(Ok(())) => None,
+                    Ok(Err(e)) => Some(format!("died: {e}")),
+                    Err(p) => Some(format!("panicked: {}", panic_message(p))),
+                };
+                if let Some(msg) = problem {
+                    eprintln!("[tunnel backend] {msg}");
+                    egress4.store.log_event("tunnel", "mesh", &format!("tunnel task {msg}, restarting"));
                 }
                 println!("[tunnel backend] restarting in 10s");
                 tokio::time::sleep(std::time::Duration::from_secs(10)).await;

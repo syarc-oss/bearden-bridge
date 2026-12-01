@@ -84,14 +84,16 @@ impl SerialLink {
     }
 
     /// Send one media channel-data payload (already the full 0x56/0x58
-    /// packet) via the firmware `room.media` CLI. `chan` is "bears"
-    /// (default) or "public". Payload must be short enough for one
-    /// 151-char CLI line.
+    /// packet) via the firmware `room.media` CLI. `chan` is a provisioned
+    /// channel name. Payload must fit the firmware room.media CLI
+    /// limit (CHUNK + 7 bytes).
     pub fn send_media(&self, payload: &[u8], chan: &str) -> Result<()> {
-        // Firmware room.media CLI decodes into a 180-byte buffer; keep this
-        // an Err (not assert) so an oversized packet can't kill the drain loop.
-        if payload.len() > 180 {
-            anyhow::bail!("media packet too long for CLI line ({} B)", payload.len());
+        if payload.len() > crate::media::CHUNK + 7 {
+            anyhow::bail!(
+                "media packet too long for firmware ({} B, max {})",
+                payload.len(),
+                crate::media::CHUNK + 7
+            );
         }
         let b64 = crate::media::b64_encode(payload);
         let kind = if payload.first() == Some(&0x72) { "fetch" } else { "media" };
@@ -103,11 +105,21 @@ impl SerialLink {
     }
 
     /// Send a channel TEXT message (e.g. a VE3/VM1/VI1 media announce) via
-    /// the firmware `room.text` CLI. `chan` is "bears" or "public".
+    /// the firmware `room.text` CLI. `chan` is a provisioned channel name.
     pub fn send_text(&self, text: &str, chan: &str) -> Result<()> {
         tx_record("text", chan, None, text);
         let mut w = self.writer.lock().unwrap();
         w.write_all(format!("room.text {chan} {text}\r").as_bytes())?;
+        w.flush()?;
+        Ok(())
+    }
+
+    /// Send a raw one-line CLI command to the room server (e.g.
+    /// `room.chan.add <name> <psk>`). Fire-and-forget: there is no reply
+    /// correlation on the serial CLI.
+    pub fn write_cmd(&self, line: &str) -> Result<()> {
+        let mut w = self.writer.lock().unwrap();
+        w.write_all(format!("{line}\r").as_bytes())?;
         w.flush()?;
         Ok(())
     }
@@ -139,6 +151,12 @@ impl SerialLink {
                 Err(e) => return Err(e).context("serial read"),
             };
             let Some(json) = line.strip_prefix("BRIDGE ") else {
+                // CLI replies to our own commands: the firmware reports rejected
+                // sends only here, so never let them pass silently.
+                if line.starts_with("ERR") {
+                    eprintln!("bearden: firmware CLI error: {line}");
+                    store.log_event("cli_error", "firmware", &line);
+                }
                 continue; // CLI echo, debug, stats: not ours
             };
             let Ok(ev) = serde_json::from_str::<BridgeLine>(json) else {
@@ -166,16 +184,22 @@ impl SerialLink {
                                 None
                             };
                             let answer = media.fetch_answer(sid, indices.as_deref());
+                            if answer.is_empty() {
+                                store.log_event(
+                                    "media",
+                                    "mesh",
+                                    &format!("fetch {sid:08x} unanswered (throttled or clip not held)"),
+                                );
+                            }
                             if !answer.is_empty() {
                                 store.log_event(
                                     "media",
                                     "mesh",
                                     &format!("fetch answer {sid:08x}: resending {} parts", answer.len()),
                                 );
-                                let chan = crate::forward::ch_word(ev.ch)
-                                    .unwrap_or("bears")
-                                    .to_string();
+                                let chan = ev.chan().to_string();
                                 let serial = self.clone();
+                                let media2 = media.clone();
                                 std::thread::spawn(move || {
                                     for pkt in &answer {
                                         let wire = crate::media::resalt(pkt);
@@ -183,16 +207,14 @@ impl SerialLink {
                                             break;
                                         }
                                         std::thread::sleep(std::time::Duration::from_millis(
-                                            crate::media::SEND_PACE_MS,
+                                            crate::media::send_pace_ms(),
                                         ));
                                     }
+                                    media2.fetch_done(sid);
                                 });
                             }
                         }
-                        media.ingest(
-                            &payload,
-                            &crate::forward::ch_word(ev.ch).unwrap_or("bears"),
-                        );
+                        media.ingest(&payload, ev.chan());
                         if let Some(fwd) = &forward {
                             fwd.handle_media(&ev, &payload);
                         }
@@ -204,10 +226,21 @@ impl SerialLink {
                     // Channel text (e.g. VE3/VM1/VI1 announces). Forwarded
                     // across channels when configured; not room chat. Also
                     // teach the media reassembler its session mode/total.
-                    media.register_envelope(
-                        &ev.text,
-                        &crate::forward::ch_word(ev.ch).unwrap_or("bears"),
-                    );
+                    media.register_envelope(&ev.text, ev.chan());
+                    let is_announce = ev.text.contains("VE3:")
+                        || ev.text.contains("VM1:")
+                        || ev.text.contains("VI1:");
+                    if !is_announce && !store.is_relay_echo(&ev.text) {
+                        // Shared-room text goes to the tunnel backend, which
+                        // checks its configured relay channel.
+                        store.log_event("mesh_chan_msg", &ev.chan(), &ev.text);
+                        let _ = tx.send(crate::events::RoomEvent {
+                            kind: crate::events::RoomEventKind::ChanText,
+                            key: ev.chan().to_string(),
+                            ts: ev.ts,
+                            text: ev.text.clone(),
+                        });
+                    }
                     if let Some(fwd) = &forward {
                         fwd.handle_text(&ev);
                     }

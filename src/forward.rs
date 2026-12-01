@@ -4,33 +4,33 @@
 //! RF egress pace can match the site's tolerance for mesh traffic.
 
 use crate::events::BridgeLine;
+use crate::media::{MediaManager, resalt, send_pace_ms};
 use crate::serial::SerialLink;
 use crate::store::Store;
 use std::collections::HashSet;
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-pub const CH_WORDS: [&str; 3] = ["bears", "public", "bears2"];
-
-pub fn ch_word(idx: i64) -> Option<&'static str> {
-    CH_WORDS.get(idx as usize).copied()
-}
-
-pub fn ch_idx(word: &str) -> Option<i64> {
-    CH_WORDS.iter().position(|w| *w == word).map(|i| i as i64)
+pub fn chan_name_ok(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 24
+        && name
+            .chars()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_' || c == '-')
 }
 
 #[derive(Debug, Clone)]
 pub struct ForwardConfig {
     pub enabled: bool,
-    pub in_idx: i64,
-    pub out_idx: i64,
+    /// Channel names (provisioned via POST /media/chan; no builtins).
+    pub in_ch: String,
+    pub out_ch: String,
     pub pace_ms: u64,
 }
 
 impl Default for ForwardConfig {
     fn default() -> Self {
-        ForwardConfig { enabled: false, in_idx: 0, out_idx: 2, pace_ms: 1500 }
+        ForwardConfig { enabled: false, in_ch: String::new(), out_ch: String::new(), pace_ms: 1500 }
     }
 }
 
@@ -92,10 +92,10 @@ impl Forwarder {
         };
         let mut cfg = ForwardConfig::default();
         if let Some(v) = env_or_cfg("forward_in", "BEARDEN_FORWARD_IN") {
-            cfg.in_idx = ch_idx(&v)?;
+            cfg.in_ch = v.trim().to_lowercase();
         }
         if let Some(v) = env_or_cfg("forward_out", "BEARDEN_FORWARD_OUT") {
-            cfg.out_idx = ch_idx(&v)?;
+            cfg.out_ch = v.trim().to_lowercase();
         }
         if let Some(v) = env_or_cfg("forward_pace_ms", "BEARDEN_FORWARD_PACE_MS") {
             cfg.pace_ms = v.parse().unwrap_or(1500).max(200);
@@ -104,9 +104,10 @@ impl Forwarder {
             env_or_cfg("forward_enabled", "BEARDEN_FORWARD_ENABLED").as_deref(),
             Some("1") | Some("true") | Some("on")
         );
-        if cfg.in_idx == cfg.out_idx {
+        if !chan_name_ok(&cfg.in_ch) || !chan_name_ok(&cfg.out_ch) || cfg.in_ch == cfg.out_ch {
             return None; // nonsense config: refuse to run
         }
+        media.set_tunnel_pair(if cfg.enabled { Some((cfg.in_ch.clone(), cfg.out_ch.clone())) } else { None });
         Some(Arc::new(Self {
             store,
             serial,
@@ -122,9 +123,10 @@ impl Forwarder {
 
     pub fn set_config(&self, cfg: ForwardConfig) {
         self.store.set_config("forward_enabled", if cfg.enabled { "1" } else { "0" });
-        self.store.set_config("forward_in", CH_WORDS[cfg.in_idx as usize]);
-        self.store.set_config("forward_out", CH_WORDS[cfg.out_idx as usize]);
+        self.store.set_config("forward_in", &cfg.in_ch);
+        self.store.set_config("forward_out", &cfg.out_ch);
         self.store.set_config("forward_pace_ms", &cfg.pace_ms.to_string());
+        self.media.set_tunnel_pair(if cfg.enabled { Some((cfg.in_ch.clone(), cfg.out_ch.clone())) } else { None });
         *self.cfg.write().unwrap() = cfg;
     }
 
@@ -141,7 +143,7 @@ impl Forwarder {
     /// link loss can no longer corrupt the far end).
     pub fn handle_media(&self, ev: &BridgeLine, _payload: &[u8]) {
         let cfg = self.config();
-        if !cfg.enabled || ev.ch != cfg.in_idx {
+        if !cfg.enabled || ev.chan() != cfg.in_ch {
             return;
         }
         // Loop guard for legacy per-packet rows still in the queue: nothing
@@ -153,7 +155,18 @@ impl Forwarder {
     /// drain re-chunks it under a fresh sid with its own announce.
     pub fn on_clip_complete(&self, sid_hex: &str, kind: &str, mode: u32, buf: &[u8], chan: &str) {
         let cfg = self.config();
-        if !cfg.enabled || ch_word(cfg.in_idx) != Some(chan) {
+        if !cfg.enabled || cfg.in_ch != chan {
+            return;
+        }
+        // While the tunnel is up the clip rides it and the peer files it in
+        // its own room (fetch-only, nothing back on RF); RF re-flood is
+        // only the fallback for a down peer.
+        if self.media.tunnel_ok.load(std::sync::atomic::Ordering::Relaxed) {
+            self.store.log_event(
+                "forward",
+                "mesh",
+                &format!("clip {sid_hex} carried to peer by tunnel (no RF re-flood)"),
+            );
             return;
         }
         // Echo of a clip we forwarded ourselves reassembles to the same
@@ -182,7 +195,7 @@ impl Forwarder {
     /// Called from the serial reader for every channel text event.
     pub fn handle_text(&self, ev: &BridgeLine) {
         let cfg = self.config();
-        if !cfg.enabled || ev.ch != cfg.in_idx || ev.text.is_empty() {
+        if !cfg.enabled || ev.chan() != cfg.in_ch || ev.text.is_empty() {
             return;
         }
         // Media announces are not forwarded as text: complete-clip
@@ -196,7 +209,13 @@ impl Forwarder {
         // prefixes and would otherwise ping-pong forever. Dedup on the
         // text with leading "<name>: " prefixes stripped so any number of
         // hops of the same message map to one key.
-        let key = fnv1a(strip_name_prefixes(&ev.text).as_bytes());
+        let mut key_bytes = Vec::with_capacity(ev.key.len() + ev.ch.len() + ev.text.len() + 2);
+        key_bytes.extend_from_slice(ev.key.as_bytes());
+        key_bytes.push(0);
+        key_bytes.extend_from_slice(ev.ch.as_bytes());
+        key_bytes.push(0);
+        key_bytes.extend_from_slice(strip_name_prefixes(&ev.text).as_bytes());
+        let key = fnv1a(&key_bytes);
         if !self.admit(key | 1) {
             return;
         }
@@ -215,56 +234,36 @@ impl Forwarder {
             .ok_or("bad b64 in clip row")?;
         let mode = v["mode"].as_u64().unwrap_or(1) as u32;
         let kind = v["kind"].as_str().unwrap_or("voice").to_string();
-        let (sid, packets) =
-            crate::media::MediaManager::chunk_outbound(&data, mode).ok_or("clip too large")?;
-        let sid_hex = format!("{sid:08x}");
-        let n = packets.len();
-        let pace = self.config().pace_ms.max(crate::media::SEND_PACE_MS);
-        let bitrate = match mode {
-            1 => 1200, 2 => 2400, 3 => 1300, 4 => 1400, 5 => 1600, 6 => 3200, _ => 700,
-        };
-        let dur = if mode == 40 { 100 } else { (data.len() as u64 * 8 / bitrate).max(1) as u32 };
-        let verb = match mode { 40 => "VI1", 32 => "VM1", _ => "VE3" };
-        let announce = format!("{}:{}:{}:{}:{}", verb, b36(sid), b36(mode), b36(n as u32), b36(dur));
-        self.media.record_outbound(sid, &packets); // answer 0x72 fetches for the forwarded copy
-        self.media.register_envelope(&announce, out); // echo of our own flood completes locally
-        self.serial.send_text(&announce, out).map_err(|e| e.to_string())?;
-        std::thread::sleep(Duration::from_secs(2)); // let the announce land first
-        // First radio2 datagram after the announce is often dropped; send
-        // packet 0 alone and let the radio settle before the paced pass.
-        self.serial
-            .send_media(&crate::media::resalt(&packets[0]), out)
-            .map_err(|e| e.to_string())?;
-        std::thread::sleep(Duration::from_secs(2));
-        for p in &packets {
-            self.serial
-                .send_media(&crate::media::resalt(p), out)
-                .map_err(|e| e.to_string())?;
-            std::thread::sleep(Duration::from_millis(pace));
-        }
-        self.store.log_event(
-            "forward",
-            "mesh",
-            &format!("forwarded {kind} clip {sid_hex}: {n} packets on {out}"),
-        );
-        Ok(())
+        flood_complete_clip(
+            self.store.clone(),
+            self.serial.clone(),
+            self.media.clone(),
+            &data,
+            &kind,
+            mode,
+            out,
+        )
     }
 
     /// Paced drain loop; run on a dedicated thread.
     pub fn run(self: Arc<Self>) {
         loop {
             let cfg = self.config();
+            if !cfg.enabled {
+                std::thread::sleep(std::time::Duration::from_millis(1000));
+                continue;
+            }
             if let Some((id, kind, payload)) = self.store.forward_pop() {
-                let out = ch_word(cfg.out_idx).unwrap_or("bears2");
+                let out = cfg.out_ch.clone();
                 let res = if kind == "clip" {
-                    self.send_complete_clip(&payload, out)
+                    self.send_complete_clip(&payload, &out)
                 } else if kind == "media" {
                     // Legacy per-packet rows (queued before this build):
                     // send once with a fresh salt and keep the fetch cache.
                     crate::media::b64_decode(&payload)
                         .ok_or_else(|| "bad b64".to_string())
                         .and_then(|p| {
-                            self.serial.send_media(&crate::media::resalt(&p), out).map_err(|e| e.to_string())?;
+                            self.serial.send_media(&crate::media::resalt(&p), &out).map_err(|e| e.to_string())?;
                             if p.len() >= 6 {
                                 let sid = u32::from_be_bytes([p[1], p[2], p[3], p[4]]);
                                 self.media.merge_outbound(sid, vec![p]);
@@ -272,7 +271,7 @@ impl Forwarder {
                             Ok(())
                         })
                 } else {
-                    self.serial.send_text(&payload, out).map_err(|e| e.to_string())
+                    self.serial.send_text(&payload, &out).map_err(|e| e.to_string())
                 };
                 match res {
                     Ok(()) => self.store.forward_mark(id, "sent"),
@@ -287,4 +286,48 @@ impl Forwarder {
             }
         }
     }
+}
+
+/// Forward a COMPLETE clip: re-chunk under a fresh sid (single clean
+/// packet class, no dual-packetization mixing), announce it, and run
+/// one paced salted pass with the packet-0 pre-send settle. The whole
+/// thing goes through the serial TX path so /media/tx records it.
+pub fn flood_complete_clip(
+    store: std::sync::Arc<Store>,
+    serial: std::sync::Arc<SerialLink>,
+    media: std::sync::Arc<MediaManager>,
+    data: &[u8],
+    kind: &str,
+    mode: u32,
+    out: &str,
+) -> Result<(), String> {
+    let (sid, packets) = MediaManager::chunk_outbound(data, mode).ok_or("clip too large")?;
+    let sid_hex = format!("{sid:08x}");
+    let n = packets.len();
+    let bitrate = match mode {
+        1 => 1200, 2 => 2400, 3 => 1300, 4 => 1400, 5 => 1600, 6 => 3200, _ => 700,
+    };
+    let dur = if mode == 40 { 100 } else { (data.len() as u64 * 8 / bitrate).max(1) as u32 };
+    let verb = match mode { 40 => "VI1", 32 => "VM1", _ => "VE3" };
+    let announce = format!("{}:{}:{}:{}:{}", verb, b36(sid), b36(mode), b36(n as u32), b36(dur));
+    media.record_outbound(sid, &packets); // answer 0x72 fetches for the forwarded copy
+    media.register_envelope(&announce, out); // echo of our own flood completes locally
+    serial.send_text(&announce, out).map_err(|e| e.to_string())?;
+    std::thread::sleep(Duration::from_secs(2)); // let the announce land first
+    // First radio2 datagram after the announce is often dropped; send
+    // packet 0 alone and let the radio settle before the paced pass.
+    serial
+        .send_media(&resalt(&packets[0]), out)
+        .map_err(|e| e.to_string())?;
+    std::thread::sleep(Duration::from_secs(2));
+    for p in &packets {
+        serial.send_media(&resalt(p), out).map_err(|e| e.to_string())?;
+        std::thread::sleep(Duration::from_millis(send_pace_ms()));
+    }
+    store.log_event(
+        "forward",
+        "mesh",
+        &format!("flooded {kind} clip {sid_hex}: {n} packets on {out}"),
+    );
+    Ok(())
 }

@@ -27,6 +27,7 @@ use crate::store::{Store, MAX_RF_CHARS};
 use async_trait::async_trait;
 use serde_json::{json, Value};
 use std::sync::Arc;
+use std::sync::atomic::Ordering::Relaxed;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const MAX_OUTBOX: usize = 200; // far-mesh events buffered between pushes
@@ -57,6 +58,27 @@ pub struct TunnelConfig {
     pub max_posts: usize,
     pub rf_gap: Duration,
     pub mode: TunnelMode,
+    /// Text digests on/off. The tunnel itself (clip transfer, parts
+    /// exchange) stays up while a config exists.
+    pub text_enabled: bool,
+    /// Channel whose mesh text is relayed per message (both dens use the
+    /// same channel name). Empty = no channel-text relay.
+    /// Legacy alias of `local_chan`; kept so older configs and peers work.
+    pub chan: String,
+    /// This den's own mesh room name for the tunnel (e.g. "bears" here,
+    /// "tac" elsewhere). Defaults to `chan`.
+    pub local_chan: String,
+    /// The peer den's room name. Text arriving under it (and clips from
+    /// it) is filed in `local_chan` here. Defaults to `chan`.
+    pub peer_chan: String,
+}
+
+impl TunnelConfig {
+    /// The den with the lexically smaller tag fetches phone clips over RF;
+    /// the other den receives its parts over the tunnel instead.
+    pub fn is_primary(&self) -> bool {
+        self.tag < self.peer_tag
+    }
 }
 
 fn env_num<T: std::str::FromStr>(key: &str, default: T) -> T {
@@ -81,6 +103,10 @@ impl TunnelConfig {
             token,
             tag,
             peer_tag,
+            text_enabled: true,
+            chan: std::env::var("BEARDEN_TUNNEL_CHAN").unwrap_or_default().trim().to_lowercase(),
+            local_chan: std::env::var("BEARDEN_TUNNEL_LOCAL_CHAN").unwrap_or_default().trim().to_lowercase(),
+            peer_chan: std::env::var("BEARDEN_TUNNEL_PEER_CHAN").unwrap_or_default().trim().to_lowercase(),
             flush_interval: Duration::from_secs(env_num("BEARDEN_TUNNEL_FLUSH_SECS", 1800)),
             max_msgs: env_num("BEARDEN_TUNNEL_MAX_MSGS", 8),
             max_posts: env_num("BEARDEN_TUNNEL_MAX_POSTS", 2),
@@ -115,11 +141,19 @@ impl TunnelConfig {
         let max_posts = v["max_posts"].as_u64().unwrap_or(2).clamp(1, 10) as usize;
         let rf_gap = v["rf_gap_secs"].as_u64().unwrap_or(60).clamp(0, 600);
         let tag = v["tag"].as_str().unwrap_or_default().trim().to_string();
+        let norm = |k: &str| v[k].as_str().unwrap_or_default().trim().to_lowercase();
+        let chan = norm("chan");
+        let local_chan = { let c = norm("local_chan"); if c.is_empty() { chan.clone() } else { c } };
+        let peer_chan = { let c = norm("peer_chan"); if c.is_empty() { chan.clone() } else { c } };
         Ok(TunnelConfig {
+            chan,
+            local_chan,
+            peer_chan,
             peer: peer.to_string(),
             token,
             tag: if tag.is_empty() { hostname_tag() } else { tag },
             peer_tag: v["peer_tag"].as_str().unwrap_or("PEER").trim().to_string(),
+            text_enabled: v["enabled"].as_bool().unwrap_or(true),
             flush_interval: Duration::from_secs(flush),
             max_msgs,
             max_posts,
@@ -138,6 +172,10 @@ impl TunnelConfig {
             "token": self.token,
             "tag": self.tag,
             "peer_tag": self.peer_tag,
+            "enabled": self.text_enabled,
+            "chan": self.chan,
+            "local_chan": self.local_chan,
+            "peer_chan": self.peer_chan,
             "flush_interval_secs": self.flush_interval.as_secs(),
             "max_msgs": self.max_msgs,
             "max_posts": self.max_posts,
@@ -290,6 +328,28 @@ pub async fn run_flush(
     sent_total
 }
 
+fn cfg_chan(cfg: Option<&TunnelConfig>) -> Option<String> {
+    cfg.filter(|c| !c.local_chan.is_empty()).map(|c| c.local_chan.clone())
+}
+
+fn save_outboxes(store: &Store, outbox: &[RoomEvent], chan_outbox: &[RoomEvent]) {
+    let mut rows: Vec<(String, u64, String)> = outbox
+        .iter()
+        .map(|e| (e.key.clone(), e.ts, e.text.clone()))
+        .collect();
+    rows.extend(chan_outbox.iter().map(|e| (format!("ch:{}|{}", e.key, e.key), e.ts, e.text.clone())));
+    let _ = store.db.lock().unwrap_or_else(|e| e.into_inner()).execute("DELETE FROM tunnel_outbox", []);
+    store.outbox_save(&rows);
+}
+
+/// Wall-clock seconds of the last tunnel tick; lets `/tunnel/status` show
+/// whether the loop is alive without access to the process logs.
+pub static LAST_TICK: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(0);
+
+pub fn now_secs() -> i64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0)
+}
+
 pub struct TunnelBackend {
     /// Shared runtime config; the backend idles while it is None.
     pub cfg: SharedTunnelCfg,
@@ -304,24 +364,29 @@ impl Backend for TunnelBackend {
         let store = ctx.egress.store.clone();
         let serial = ctx.egress.serial.clone();
         let http = reqwest::Client::builder()
-            .timeout(Duration::from_secs(30))
+            .timeout(Duration::from_secs(60))
             .build()?;
+        let media = ctx.egress.media.clone();
         // Mesh events are pushed in batches between flushes. On restart we
         // start from "now" (no history replay) but keep the buffer in
         // memory across push failures — and persist it to the DB so a
         // restart during a peer outage does not drop queued traffic.
-        let mut outbox: Vec<RoomEvent> = store
-            .outbox_take()
-            .into_iter()
-            .map(|(key, ts, text)| RoomEvent {
-                kind: RoomEventKind::Message,
-                key,
-                ts,
-                text,
-            })
-            .collect();
-        if !outbox.is_empty() {
-            println!("[tunnel] restored {} buffered push msgs from DB", outbox.len());
+        let mut outbox: Vec<RoomEvent> = Vec::new();
+        // Channel-text outbox (relayed to the peer for the fetch-only clip
+        // relay and room mirror). Persisted with a "ch:" key prefix.
+        let mut chan_outbox: Vec<RoomEvent> = Vec::new();
+        for (key, ts, text) in store.outbox_take() {
+            if let Some(chan) = key.strip_prefix("ch:") {
+                if chan_outbox.len() < MAX_OUTBOX {
+                    let (chan, _) = chan.split_once('|').unwrap_or((chan, ""));
+                    chan_outbox.push(RoomEvent { kind: RoomEventKind::ChanText, key: chan.to_string(), ts, text });
+                }
+            } else {
+                outbox.push(RoomEvent { kind: RoomEventKind::Message, key, ts, text });
+            }
+        }
+        if !outbox.is_empty() || !chan_outbox.is_empty() {
+            println!("[tunnel] restored {} buffered push msgs from DB ({} channel)", outbox.len(), chan_outbox.len());
         }
         let mut poll_cursor: i64 = 0;
         // Short tick; the flush interval is checked against `last_flush`
@@ -331,16 +396,34 @@ impl Backend for TunnelBackend {
         let mut last_flush = Instant::now();
         let mut logged_cfg: Option<TunnelConfig> = None;
         loop {
+            let stepped = tokio::time::timeout(Duration::from_secs(170), async {
             tokio::select! {
                 ev = ctx.inbound.recv() => {
                     if let Ok(ev) = ev {
-                        let is_digest = shared.read().unwrap()
+                        let is_digest = shared.read().unwrap_or_else(|e| e.into_inner())
                             .as_ref().map(|c| c.is_digest(&ev.text))
                             .unwrap_or(false);
+                        if ev.kind == RoomEventKind::ChanText {
+                            if !cfg_chan(shared.read().unwrap_or_else(|e| e.into_inner()).as_ref()).map(|c| c == ev.key).unwrap_or(false)
+                                || store.is_relay_echo(&ev.text)
+                                || !store.remember_relayed(&ev.text)
+                                || chan_outbox.iter().any(|e| e.key == ev.key)
+                            {
+                                return;
+                            }
+                            if chan_outbox.len() >= MAX_OUTBOX {
+                                chan_outbox.remove(0);
+                            }
+                            chan_outbox.push(ev);
+                            return;
+                        }
                         if ev.kind == RoomEventKind::Message
                             && !is_digest
                             && !store.was_injected(&ev.text)
                         {
+                            if outbox.iter().any(|e| e.key == ev.key) {
+                                return;
+                            }
                             if outbox.len() >= MAX_OUTBOX {
                                 outbox.remove(0); // drop oldest
                             }
@@ -349,18 +432,164 @@ impl Backend for TunnelBackend {
                     }
                 }
                 _ = tick.tick() => {
-                    let cfg = shared.read().unwrap().clone();
-                    let Some(cfg) = cfg else { continue }; // disabled: idle
+                    LAST_TICK.store(now_secs(), Relaxed);
+                    let cfg = shared.read().unwrap_or_else(|e| e.into_inner()).clone();
+                    media.tunnel_ok.store(cfg.is_some(), Relaxed);
+                    media.set_tunnel_rooms(cfg.as_ref().map(|c| (c.peer_chan.clone(), c.local_chan.clone())));
+                    let Some(cfg) = cfg else { return }; // disabled: idle
                     if logged_cfg.as_ref() != Some(&cfg) {
                         println!(
-                            "[tunnel] enabled: peer={} tag={} mode={:?} flush={}s",
-                            cfg.peer, cfg.tag, cfg.mode, cfg.flush_interval.as_secs()
+                            "[tunnel] enabled: peer={} tag={} mode={:?} flush={}s text={} primary={}",
+                            cfg.peer, cfg.tag, cfg.mode, cfg.flush_interval.as_secs(),
+                            cfg.text_enabled, cfg.is_primary()
                         );
                         logged_cfg = Some(cfg.clone());
-                        last_flush = Instant::now(); // fresh interval after change
+                        media.is_primary.store(cfg.is_primary(), Relaxed);
                     }
-                    if last_flush.elapsed() < cfg.flush_interval {
-                        continue;
+                    for _ in 0..50 {
+                        let Some((id, payload)) = store.tunnel_clip_pop() else { break };
+                        let body: Value = match serde_json::from_str(&payload) {
+                            Ok(v) => v,
+                            Err(e) => {
+                                eprintln!("[tunnel] dropping malformed clip {}: {e}", id);
+                                store.tunnel_clip_mark(id, "sent");
+                                return;
+                            }
+                        };
+                        let ok = match http
+                            .post(format!("{}/tunnel/clip", cfg.peer))
+                            .header("X-Tunnel-Token", &cfg.token)
+                            .json(&body)
+                            .send()
+                            .await
+                        {
+                            Ok(r) => {
+                                let st = r.status();
+                                if !st.is_success() {
+                                    let sid = body["sid"].as_str().unwrap_or("?").to_string();
+                                    eprintln!("[tunnel] clip push rejected by peer: HTTP {st} (row {id}, sid {sid})");
+                                    store.log_event("tunnel", "mesh", &format!("clip push rejected by peer: HTTP {st} (sid {sid})"));
+                                }
+                                st.is_success()
+                            }
+                            Err(e) => {
+                                eprintln!("[tunnel] clip push error: {e}");
+                                store.log_event("tunnel", "mesh", &format!("clip push error: {e}"));
+                                false
+                            }
+                        };
+                        if ok {
+                            store.tunnel_clip_mark(id, "sent");
+                            println!("[tunnel] clip {} relayed to peer", body["sid"].as_str().unwrap_or("?"));
+                        } else {
+                            store.tunnel_clip_mark(id, "new");
+                            break;
+                        }
+                    }
+                    for push in media.take_parts_pushes() {
+                        let body = json!({
+                            "sid": format!("{:08x}", push.sid),
+                            "chan": push.chan,
+                            "total": push.total,
+                            "mode": push.mode,
+                            "kind": push.kind,
+                            "parts": push.parts.iter()
+                                .map(|(idx, b64)| json!({"idx": idx, "b64": b64}))
+                                .collect::<Vec<_>>(),
+                        });
+                        let ok = match http
+                            .post(format!("{}/tunnel/parts", cfg.peer))
+                            .header("X-Tunnel-Token", &cfg.token)
+                            .json(&body)
+                            .send()
+                            .await
+                        {
+                            Ok(r) => {
+                                let st = r.status();
+                                if !st.is_success() {
+                                    eprintln!("[tunnel] parts push rejected by peer: HTTP {st} (sid {:08x})", push.sid);
+                                    store.log_event("tunnel", "mesh", &format!("parts push rejected by peer: HTTP {st} (sid {:08x})", push.sid));
+                                }
+                                st.is_success()
+                            }
+                            Err(e) => {
+                                eprintln!("[tunnel] parts push error: {e}");
+                                store.log_event("tunnel", "mesh", &format!("parts push error: {e}"));
+                                false
+                            }
+                        };
+                    media.parts_push_result(ok);
+                }
+
+                    last_flush = Instant::now(); // fresh interval after change
+                    if cfg.text_enabled && !store.kill_switch() {
+                        let rows = store.tunnel_relay_pending(50);
+                        let mut sent_ids = Vec::new();
+                        let mut failed = false;
+                        for (n, (id, chan, sender, text)) in rows.iter().enumerate() {
+                            let text = if chan == "post" {
+                                format!("{}/{}: {}", cfg.peer_tag, sender, text)
+                            } else {
+                                text.clone()
+                            };
+                            store.remember_relayed(&text);
+                            if chan == "post" {
+                                store.remember_injected(&text);
+                            }
+                            let res = if chan == "post" { serial.post(&text) } else { serial.send_text(&text, chan) };
+                            match res {
+                                Ok(()) => {
+                                    sent_ids.push(*id);
+                                    store.log_event("tunnel_out", &cfg.peer_tag, &text);
+                                    if n + 1 < rows.len() {
+                                        tokio::time::sleep(Duration::from_secs(2)).await;
+                                    }
+                                }
+                                Err(e) => {
+                                    eprintln!("[tunnel] rf relay failed: {e}");
+                                    store.log_event("tunnel", "mesh", &format!("rf relay failed: {e}"));
+                                    failed = true;
+                                    break;
+                                }
+                            }
+                        }
+                        // Rows that went out are done; in push mode nothing else
+                        // marks them, and a pending row re-sends on every tick.
+                        store.tunnel_mark(&sent_ids, "sent");
+                        if failed && sent_ids.is_empty() && !rows.is_empty() {
+                            tokio::time::sleep(Duration::from_secs(30)).await;
+                        }
+                    }
+                    if !chan_outbox.is_empty() {
+                        // Channel text goes out per message, right away.
+                        let msgs: Vec<_> = chan_outbox
+                            .iter()
+                            .map(|e| json!({"key": e.key, "ts": e.ts, "text": e.text, "ch": cfg.local_chan}))
+                            .collect();
+                        let url = format!("{}/tunnel/ingest", cfg.peer);
+                        match http.post(&url).header("X-Tunnel-Token", &cfg.token)
+                            .json(&json!({"tag": cfg.tag, "msgs": msgs})).send().await
+                        {
+                            Ok(resp) if resp.status().is_success() => {
+                                chan_outbox.clear();
+                                save_outboxes(&store, &outbox, &chan_outbox);
+                            }
+                            Ok(resp) => {
+                                let sc = resp.status().as_u16();
+                                eprintln!("[tunnel] channel push failed: {sc}");
+                                if (400..500).contains(&sc) && !matches!(sc, 401 | 403 | 408 | 429) {
+                                    chan_outbox.clear();
+                                }
+                                save_outboxes(&store, &outbox, &chan_outbox);
+                            }
+                            Err(e) => {
+                                eprintln!("[tunnel] channel push error: {e}");
+                                save_outboxes(&store, &outbox, &chan_outbox);
+                            }
+                        }
+                    }
+                    if !cfg.text_enabled || last_flush.elapsed() < cfg.flush_interval {
+                        return;
                     }
                     last_flush = Instant::now();
                     if cfg.mode == TunnelMode::Poll {
@@ -388,7 +617,7 @@ impl Backend for TunnelBackend {
                                                 m["text"].as_str().unwrap_or(""),
                                             );
                                             if !cfg.is_digest(text) {
-                                                store.tunnel_enqueue(&cfg.peer_tag, key, text);
+                                                store.tunnel_enqueue(&cfg.peer_tag, key, text, "");
                                             }
                                         }
                                     }
@@ -413,22 +642,23 @@ impl Backend for TunnelBackend {
                         {
                             Ok(resp) if resp.status().is_success() => {
                                 outbox.clear();
-                                store.outbox_clear();
+                                save_outboxes(&store, &outbox, &chan_outbox);
                             }
                             Ok(resp) => {
                                 eprintln!("[tunnel] push failed: {}", resp.status());
-                                // 4xx means the peer rejected the batch for
-                                // good: drop it rather than retry forever.
-                                if resp.status().is_client_error() {
+                                // Most 4xx mean the peer rejected the batch
+                                // for good (drop it), but 408/429 are transient
+                                // and 401/403 are a config problem worth
+                                // fixing rather than silently losing traffic.
+                                let sc = resp.status().as_u16();
+                                if (400..500).contains(&sc) && !matches!(sc, 401 | 403 | 408 | 429) {
                                     outbox.clear();
-                                    store.outbox_clear();
-                                } else {
-                                    store.outbox_save(&outbox.iter().map(|e| (e.key.clone(), e.ts, e.text.clone())).collect::<Vec<_>>());
                                 }
+                                save_outboxes(&store, &outbox, &chan_outbox);
                             }
                             Err(e) => {
                                 eprintln!("[tunnel] push error: {e}");
-                                store.outbox_save(&outbox.iter().map(|e| (e.key.clone(), e.ts, e.text.clone())).collect::<Vec<_>>());
+                                save_outboxes(&store, &outbox, &chan_outbox);
                             }
                         }
                     }
@@ -437,6 +667,11 @@ impl Backend for TunnelBackend {
                         println!("[tunnel] digest flush: {sent} msgs on RF");
                     }
                 }
+            }
+            }).await;
+            if stepped.is_err() {
+                eprintln!("[tunnel] tick stalled >170s, resetting iteration");
+                store.log_event("tunnel", "mesh", "tick stalled >170s, resetting iteration");
             }
         }
     }
@@ -452,6 +687,10 @@ mod tests {
             token: "t".into(),
             tag: "US".into(),
             peer_tag: "AU".into(),
+            text_enabled: true,
+            chan: "bears".into(),
+            local_chan: "bears".into(),
+            peer_chan: "bears".into(),
             flush_interval: Duration::from_secs(60),
             max_msgs: 4,
             max_posts: 2,
@@ -487,6 +726,49 @@ mod tests {
         for l in &lines {
             assert!(l.chars().count() <= MAX_RF_CHARS, "line too long: {l}");
         }
+    }
+
+    #[test]
+    fn chan_config_round_trip_and_default() {
+        let mut c = cfg();
+        let back = TunnelConfig::from_json(&c.to_json()).unwrap();
+        assert_eq!(back.chan, "bears");
+        assert_eq!(cfg_chan(Some(&back)).as_deref(), Some("bears"));
+        c.local_chan.clear();
+        assert_eq!(cfg_chan(Some(&c)), None);
+        let mut v = c.to_json();
+        v["chan"] = json!(" Bears ");
+        assert_eq!(TunnelConfig::from_json(&v).unwrap().chan, "bears");
+        // `chan` alone is the legacy form: an empty value with no explicit
+        // rooms means no channel-text relay.
+        v["local_chan"] = json!("");
+        v["peer_chan"] = json!("");
+        v["chan"] = json!("");
+        let bare = TunnelConfig::from_json(&v).unwrap();
+        assert!(bare.chan.is_empty());
+        assert_eq!(cfg_chan(Some(&bare)), None);
+    }
+
+    #[test]
+    fn distinct_room_names_round_trip() {
+        let mut v = cfg().to_json();
+        v["local_chan"] = json!(" TAC ");
+        v["peer_chan"] = json!("Bears");
+        let c = TunnelConfig::from_json(&v).unwrap();
+        assert_eq!(c.local_chan, "tac");
+        assert_eq!(c.peer_chan, "bears");
+        assert_eq!(cfg_chan(Some(&c)).as_deref(), Some("tac"));
+        let back = TunnelConfig::from_json(&c.to_json()).unwrap();
+        assert_eq!((back.local_chan, back.peer_chan), ("tac".to_string(), "bears".to_string()));
+    }
+
+    #[test]
+    fn legacy_chan_only_config_fills_both_rooms() {
+        let mut v = cfg().to_json();
+        v["local_chan"] = json!("");
+        v["peer_chan"] = json!("");
+        let c = TunnelConfig::from_json(&v).unwrap();
+        assert_eq!((c.local_chan.clone(), c.peer_chan.clone()), ("bears".into(), "bears".into()));
     }
 
     #[test]

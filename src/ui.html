@@ -38,7 +38,7 @@
 </style>
 </head>
 <body>
-<h1>🐻 Bear Den Bridge <span>mesh ↔ XMPP</span></h1>
+<h1>🐻 Bear Den Bridge <span id="backend-label">mesh ↔ …</span></h1>
 
 <div class="panel" id="token-row">
   <div class="row">
@@ -57,13 +57,34 @@
   </div>
 </div>
 
+<div class="panel" id="services">
+  <b>Services</b>
+  <span class="muted">(changes restart the bridge)</span>
+  <div class="row" style="margin-top:8px" id="svc-row"></div>
+</div>
+
 <div class="panel">
   <b>Send to mesh</b>
   <div class="row" style="margin-top:8px">
     <input type="text" id="send-name" placeholder="name" size="8" value="admin">
     <input type="text" id="send-text" placeholder="message (clipped to 180 chars)" size="48">
+    <select id="send-chan" title="Channel to send on" onchange="selPersist()"><option value="">default room</option></select>
     <button onclick="doSend()">Send</button>
+    <span class="muted" id="send-chan-note"></span>
   </div>
+</div>
+
+<div class="panel" id="tunnel-panel">
+  <b>Tunnel rooms</b>
+  <span class="muted" id="tunnel-state"></span>
+  <div class="row" style="margin-top:8px">
+    <label>This den's room <input type="text" id="tun-local" size="12" placeholder="bears"></label>
+    <label>Peer den's room <input type="text" id="tun-peer" size="12" placeholder="tac"></label>
+    <button onclick="saveTunnelRooms()">Save</button>
+  </div>
+  <div class="muted">Each den names the tunnel after its own mesh room (a TAC or response group
+    may use a different name). Text from the peer is posted into this den's room; clips from the
+    peer are filed and announced here under this den's room. Rooms must be provisioned channels.</div>
 </div>
 
 <div class="panel">
@@ -104,14 +125,20 @@ function tsfmt(ts) {
 
 async function refresh() {
   try {
-    const [status, users, events] = await Promise.all([
-      api('/status'), api('/users'), api('/events?limit=100')
+    const [status, users, events, chans, tun] = await Promise.all([
+      api('/status'), api('/users'), api('/events?limit=100'),
+      api('/media/chans').catch(() => null), api('/tunnel/config').catch(() => null)
     ]);
+    renderChans(chans && chans.channels || []);
+    renderTunnel(tun);
+    renderServices(status.services || []);
     $('ks').textContent = status.kill_switch ? 'ENGAGED' : 'clear';
     $('ks').className = 'badge ' + (status.kill_switch ? 'bad' : 'ok');
     $('ks-btn').textContent = status.kill_switch ? 'Release' : 'Engage';
     $('ks-btn').className = status.kill_switch ? 'good' : 'danger';
     $('usercount').textContent = users.length;
+    const bs = (status.backends || []).map(b => b[0].toUpperCase() + b.slice(1));
+    $('backend-label').textContent = bs.length ? 'mesh ↔ ' + bs.join(' + ') : 'mesh only (no chat backend)';
 
     const ub = $('users').querySelector('tbody');
     ub.innerHTML = users.map(u => {
@@ -134,6 +161,30 @@ async function refresh() {
   } catch (e) {}
 }
 
+const SVC_NAMES = {xmpp: 'XMPP chat', matrix: 'Matrix chat', tunnel: 'Tunnel', forwarder: 'Channel forwarder'};
+
+function renderServices(list) {
+  $('svc-row').innerHTML = list.map(s => {
+    const label = SVC_NAMES[s.name] || s.name;
+    if (!s.configured) {
+      return `<span>${label}: <span class="badge idle">not configured</span></span>`;
+    }
+    const st = s.enabled ? '<span class="badge ok">ON</span>' : '<span class="badge bad">OFF</span>';
+    const action = s.enabled ? 'OFF' : 'ON';
+    const cls = s.enabled ? 'danger' : 'good';
+    return `<span>${label}: ${st}
+      <button class="${cls}" onclick="toggleService('${s.name}',${!s.enabled})">${action}</button></span>`;
+  }).join('');
+}
+
+async function toggleService(name, on) {
+  const label = SVC_NAMES[name] || name;
+  if (!confirm('Turn ' + (on ? 'ON ' : 'OFF ') + label + '? The bridge will restart.')) return;
+  const r = await api('/services', { method: 'POST', body: JSON.stringify({name, enabled: on}) });
+  if (r && r.error) alert(r.error);
+  setTimeout(refresh, 4000);
+}
+
 async function toggleKill() {
   const s = await api('/status');
   const on = s.kill_switch ? 'off' : 'on';
@@ -146,11 +197,59 @@ async function setUser(backend, name, action) {
   refresh();
 }
 
+let CHAN_SIG = '';
+function renderChans(list) {
+  const sig = list.map(c => c.name).join(',');
+  if (sig === CHAN_SIG) return;
+  CHAN_SIG = sig;
+  const sel = $('send-chan');
+  const cur = sessionStorage.getItem('bd_send_chan') || '';
+  sel.innerHTML = '<option value="">default room</option>' +
+    list.map(c => `<option value="${c.name}">${c.name}</option>`).join('');
+  sel.value = list.some(c => c.name === cur) ? cur : '';
+  $('send-chan-note').textContent = list.length ? '' : '(no channels provisioned yet)';
+}
+selPersist = () => sessionStorage.setItem('bd_send_chan', $('send-chan').value);
+
+let TUN_SIG = '';
+function renderTunnel(tun) {
+  const c = tun && tun.config;
+  const p = $('tunnel-panel');
+  if (!c) {
+    $('tunnel-state').textContent = tun ? '(tunnel not configured)' : '';
+    p.querySelectorAll('input,button').forEach(e => e.disabled = true);
+    TUN_SIG = '';
+    return;
+  }
+  p.querySelectorAll('input,button').forEach(e => e.disabled = false);
+  const sig = c.local_chan + '|' + c.peer_chan;
+  if (sig !== TUN_SIG) {
+    TUN_SIG = sig;
+    $('tun-local').value = c.local_chan || '';
+    $('tun-peer').value = c.peer_chan || '';
+  }
+  $('tunnel-state').textContent = `(peer ${c.peer_tag || 'peer'} via ${c.peer})`;
+}
+
+async function saveTunnelRooms() {
+  const local = $('tun-local').value.trim().toLowerCase();
+  const peer = $('tun-peer').value.trim().toLowerCase();
+  const bad = n => n && !/^[a-z0-9_-]{1,24}$/.test(n);
+  if (bad(local) || bad(peer)) { alert('Room names: 1-24 chars, a-z 0-9 _ -'); return; }
+  if (!local || !peer) { if (!confirm('An empty room name turns channel-text relay off. Save anyway?')) return; }
+  const r = await api('/tunnel/config', { method: 'POST', body: JSON.stringify({ local_chan: local, peer_chan: peer }) });
+  if (!r.ok) alert(r.error || 'save failed');
+  TUN_SIG = '';
+  refresh();
+}
+
 async function doSend() {
   const text = $('send-text').value.trim();
   if (!text) return;
   const name = $('send-name').value.trim() || 'admin';
-  const r = await api('/send', { method: 'POST', body: JSON.stringify({ name, text }) });
+  const chan = $('send-chan').value;
+  selPersist();
+  const r = await api('/send', { method: 'POST', body: JSON.stringify({ name, text, chan }) });
   if (!r.ok) alert(r.error || 'send failed');
   $('send-text').value = '';
   refresh();

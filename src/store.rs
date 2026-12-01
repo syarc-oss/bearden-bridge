@@ -22,11 +22,14 @@ pub enum UserState {
 }
 
 pub struct Store {
-    db: Mutex<Connection>,
+    pub(crate) db: Mutex<Connection>,
     /// (user_key, timestamps of accepted messages) for quota accounting.
     quota: Mutex<Vec<(String, Instant)>>,
     /// Recently injected content hashes: mesh->backend->mesh loop guard.
     recent_hashes: Mutex<HashSet<u64>>,
+    /// Exact texts we put on RF for the tunnel (loop guard for channel
+    /// text, which has no sys flag).
+    relayed: Mutex<Vec<String>>,
     kill_switch: Mutex<bool>,
 }
 
@@ -58,7 +61,7 @@ impl Store {
             );",
         )?;
         // Linking columns (added later; harmless if they already exist).
-        let _ = db.execute_batch("ALTER TABLE users ADD COLUMN console_uid TEXT;");
+        let _ = db.execute_batch("ALTER TABLE tunnel_queue ADD COLUMN chan TEXT NOT NULL DEFAULT '';");
         let _ = db.execute_batch("ALTER TABLE users ADD COLUMN challenge TEXT;");
         let _ = db.execute_batch("ALTER TABLE users ADD COLUMN challenged_at INTEGER;");
         let _ = db.execute_batch(
@@ -92,10 +95,29 @@ impl Store {
         let _ = db.execute_batch(
             "CREATE TABLE IF NOT EXISTS tunnel_outbox (k TEXT PRIMARY KEY, ts INTEGER NOT NULL, text TEXT NOT NULL);",
         );
+        let _ = db.execute_batch(
+            "CREATE TABLE IF NOT EXISTS tunnel_clips (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                ts INTEGER NOT NULL,
+                payload TEXT NOT NULL,
+                status TEXT NOT NULL DEFAULT 'new'
+            );",
+        );
+        let _ = db.execute_batch(
+            "CREATE TABLE IF NOT EXISTS media_channels (
+                name TEXT PRIMARY KEY,
+                psk_b64 TEXT NOT NULL,
+                added_at INTEGER NOT NULL
+            );",
+        );
+        // A row left 'sending' by a crash/restart mid-send would never drain.
+        let _ = db.execute("UPDATE forward_queue SET status = 'new' WHERE status = 'sending'", []);
+        let _ = db.execute("UPDATE tunnel_clips SET status = 'new' WHERE status = 'sending'", []);
         Ok(Store {
             db: Mutex::new(db),
             quota: Mutex::new(Vec::new()),
             recent_hashes: Mutex::new(HashSet::new()),
+            relayed: Mutex::new(Vec::new()),
             kill_switch: Mutex::new(false),
         })
     }
@@ -120,6 +142,18 @@ impl Store {
             .unwrap()
             .query_row(
                 "SELECT size_bytes FROM bridge_media WHERE sid = ? AND status = 'complete'",
+                rusqlite::params![sid],
+                |r| r.get(0),
+            )
+            .ok()
+    }
+
+    pub fn media_filename(&self, sid: &str) -> Option<String> {
+        self.db
+            .lock()
+            .unwrap()
+            .query_row(
+                "SELECT filename FROM bridge_media WHERE sid = ? AND status = 'complete'",
                 rusqlite::params![sid],
                 |r| r.get(0),
             )
@@ -367,6 +401,32 @@ impl Store {
         let _ = self.db.lock().unwrap().execute("DELETE FROM config WHERE key = ?", [key]);
     }
 
+    // ---- media channel provisioning (mirrors firmware bridge_chans) ----
+
+    pub fn media_chan_list(&self) -> Vec<(String, String)> {
+        self.db
+            .lock()
+            .unwrap()
+            .prepare("SELECT name, psk_b64 FROM media_channels ORDER BY name")
+            .and_then(|mut s| {
+                s.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+                    .map(|rows| rows.filter_map(Result::ok).collect())
+            })
+            .unwrap_or_default()
+    }
+
+    pub fn media_chan_add(&self, name: &str, psk_b64: &str) {
+        let _ = self.db.lock().unwrap().execute(
+            "INSERT INTO media_channels (name, psk_b64, added_at) VALUES (?, ?, unixepoch())
+             ON CONFLICT(name) DO UPDATE SET psk_b64 = excluded.psk_b64",
+            [name, psk_b64],
+        );
+    }
+
+    pub fn media_chan_del(&self, name: &str) {
+        let _ = self.db.lock().unwrap().execute("DELETE FROM media_channels WHERE name = ?", [name]);
+    }
+
     // ---- inter-bridge tunnel (store-and-forward bulletin relay) ----
 
     /// Queue a far-mesh message for the next RF digest flush.
@@ -407,6 +467,45 @@ impl Store {
             .lock()
             .unwrap()
             .query_row("SELECT COUNT(*) FROM forward_queue WHERE status = 'new'", [], |r| r.get(0))
+            .unwrap_or(0)
+    }
+
+    /// Queue a completed clip for the peer den over the tunnel.
+    pub fn tunnel_clip_enqueue(&self, payload: &str) {
+        let _ = self.db.lock().unwrap().execute(
+            "INSERT INTO tunnel_clips (ts, payload) VALUES (?1, ?2)",
+            rusqlite::params![Self::now(), payload],
+        );
+    }
+
+    /// Next queued clip (oldest first), marked 'sending'.
+    pub fn tunnel_clip_pop(&self) -> Option<(i64, String)> {
+        let db = self.db.lock().unwrap();
+        let row = db
+            .query_row(
+                "SELECT id, payload FROM tunnel_clips WHERE status = 'new' ORDER BY id LIMIT 1",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .ok();
+        if let Some((id, _)) = &row {
+            let _ = db.execute("UPDATE tunnel_clips SET status = 'sending' WHERE id = ?1", rusqlite::params![id]);
+        }
+        row
+    }
+
+    pub fn tunnel_clip_mark(&self, id: i64, status: &str) {
+        let _ = self.db.lock().unwrap().execute(
+            "UPDATE tunnel_clips SET status = ?2 WHERE id = ?1",
+            rusqlite::params![id, status],
+        );
+    }
+
+    pub fn tunnel_clip_depth(&self) -> i64 {
+        self.db
+            .lock()
+            .unwrap()
+            .query_row("SELECT COUNT(*) FROM tunnel_clips WHERE status != 'sent'", [], |r| r.get(0))
             .unwrap_or(0)
     }
 
@@ -454,10 +553,27 @@ impl Store {
         let _ = self.db.lock().unwrap().execute("DELETE FROM tunnel_outbox", []);
     }
 
-    pub fn tunnel_enqueue(&self, origin: &str, sender: &str, text: &str) {
-        let _ = self.db.lock().unwrap().execute(
-            "INSERT INTO tunnel_queue (ts, origin, sender, text) VALUES (?, ?, ?, ?)",
-            rusqlite::params![Self::now(), origin, sender, text],
+    /// `chan`: channel name for channel text, "post" for push-mode room
+    /// posts, "" for legacy poll-mode rows (digest path).
+    pub fn tunnel_enqueue(&self, origin: &str, sender: &str, text: &str, chan: &str) {
+        let db = self.db.lock().unwrap();
+        // Receive-side dedup: the same origin+text still waiting (sent
+        // within the last 10 min) is a peer retry, not a new message.
+        let dup: bool = db
+            .query_row(
+                "SELECT COUNT(*) FROM tunnel_queue WHERE origin = ?1 AND text = ?2 AND chan = ?4 AND ts > ?3 \
+                 AND (status = 'pending' OR status = 'sent')",
+                rusqlite::params![origin, text, Self::now() - 600, chan],
+                |r| r.get::<_, i64>(0),
+            )
+            .map(|n| n > 0)
+            .unwrap_or(false);
+        if dup {
+            return;
+        }
+        let _ = db.execute(
+            "INSERT INTO tunnel_queue (ts, origin, sender, text, chan) VALUES (?, ?, ?, ?, ?)",
+            rusqlite::params![Self::now(), origin, sender, text, chan],
         );
     }
 
@@ -477,6 +593,57 @@ impl Store {
                 rows.collect::<Result<Vec<_>, _>>()
             })
             .unwrap_or_default()
+    }
+
+    /// Pending tunnel rows that carry a channel marker, oldest first:
+    /// (id, chan, sender, text).
+    pub fn tunnel_relay_pending(&self, limit: usize) -> Vec<(i64, String, String, String)> {
+        self.db
+            .lock()
+            .unwrap()
+            .prepare(
+                "SELECT id, chan, sender, text FROM tunnel_queue \
+                 WHERE status = 'pending' AND chan != '' ORDER BY id LIMIT ?",
+            )
+            .and_then(|mut s| {
+                let rows = s.query_map([limit as i64], |r| {
+                    Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+                })?;
+                rows.collect::<Result<Vec<_>, _>>()
+            })
+            .unwrap_or_default()
+    }
+
+    /// Remember text we relayed onto RF. False if it is already remembered.
+    pub fn remember_relayed(&self, text: &str) -> bool {
+        let mut r = self.relayed.lock().unwrap();
+        if r.iter().any(|t| t == text) {
+            return false;
+        }
+        if r.len() >= 256 {
+            r.remove(0);
+        }
+        r.push(text.to_string());
+        true
+    }
+
+    /// True if `text` is (or is a mesh-prefixed echo of) something we
+    /// relayed: each RF hop prepends "<name>: ".
+    pub fn is_relay_echo(&self, text: &str) -> bool {
+        let r = self.relayed.lock().unwrap();
+        r.iter().any(|known| {
+            let mut t = text;
+            for _ in 0..4 {
+                if t == known {
+                    return true;
+                }
+                match t.split_once(": ") {
+                    Some((name, rest)) if !name.is_empty() && name.len() <= 32 && !name.contains('\n') => t = rest,
+                    _ => return false,
+                }
+            }
+            false
+        })
     }
 
     pub fn tunnel_mark(&self, ids: &[i64], status: &str) {
@@ -576,5 +743,48 @@ impl Store {
         let clipped: String = text.chars().take(MAX_RF_CHARS).collect();
         let _ = name;
         Ok(format!("{name}: {clipped}"))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn store() -> Store {
+        // One directory per test: parallel tests must not delete each other's DB.
+        static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "bearden-store-test-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+        ));
+        let _ = std::fs::create_dir_all(&dir);
+        Store::open(&dir.join("s.db")).unwrap()
+    }
+
+    #[test]
+    fn relay_echo_strips_hop_prefixes() {
+        let s = store();
+        assert!(s.remember_relayed("hello there"));
+        assert!(!s.remember_relayed("hello there"));
+        assert!(s.is_relay_echo("hello there"));
+        assert!(s.is_relay_echo("Bear Den2: hello there"));
+        assert!(s.is_relay_echo("Bear Den: Bear Den2: hello there"));
+        assert!(!s.is_relay_echo("hello there too"));
+        assert!(!s.is_relay_echo("someone: other text"));
+    }
+
+    #[test]
+    fn tunnel_queue_keeps_channel_marker() {
+        let s = store();
+        s.tunnel_enqueue("AU", "aabb", "chan text", "bears");
+        s.tunnel_enqueue("AU", "aabb", "chan text", "bears"); // dup
+        s.tunnel_enqueue("AU", "ccdd", "post text", "post");
+        s.tunnel_enqueue("AU", "eeff", "legacy", "");
+        let rows = s.tunnel_relay_pending(10);
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].1, "bears");
+        assert_eq!(rows[1].1, "post");
+        assert_eq!(s.tunnel_pending(10).len(), 3);
     }
 }

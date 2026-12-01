@@ -7,7 +7,7 @@
 //! Verification codes are delivered as DMs (auto-created direct rooms).
 //!
 //! Config (all required to enable): BEARDEN_MATRIX_HOMESERVER (base URL,
-//! e.g. http://matrix.server1.example.net:8008), BEARDEN_MATRIX_USER,
+//! e.g. http://matrix.wizard.syarc.net:8008), BEARDEN_MATRIX_USER,
 //! BEARDEN_MATRIX_PASSWORD, BEARDEN_MATRIX_ROOM (room id or alias).
 
 use std::collections::HashMap;
@@ -154,6 +154,44 @@ impl Mx {
         Ok(out)
     }
 
+    /// Upload raw bytes to the homeserver media store; returns mxc:// URI.
+    async fn upload(&self, bytes: &[u8], filename: &str, content_type: &str) -> Result<String, String> {
+        let url = format!(
+            "{}/_matrix/media/r0/upload?access_token={}&filename={}",
+            self.hs,
+            self.token,
+            urlencode(filename)
+        );
+        let resp = self
+            .http
+            .post(&url)
+            .header(reqwest::header::CONTENT_TYPE, content_type)
+            .body(bytes.to_vec())
+            .send()
+            .await
+            .map_err(|e| e.to_string())?;
+        let status = resp.status();
+        let out: Value = resp.json().await.map_err(|e| e.to_string())?;
+        if !status.is_success() {
+            return Err(format!("{status} {}", out["error"].as_str().unwrap_or("")));
+        }
+        out["content_uri"]
+            .as_str()
+            .map(String::from)
+            .ok_or_else(|| "upload returned no content_uri".into())
+    }
+
+    /// Download an mxc:// URI to raw bytes.
+    async fn download(&self, mxc: &str) -> Result<Vec<u8>, String> {
+        let id = mxc.trim_start_matches("mxc://");
+        let url = format!("{}/_matrix/media/r0/download/{id}", self.hs);
+        let resp = self.http.get(&url).send().await.map_err(|e| e.to_string())?;
+        if !resp.status().is_success() {
+            return Err(format!("download {}", resp.status()));
+        }
+        resp.bytes().await.map(|b| b.to_vec()).map_err(|e| e.to_string())
+    }
+
     /// Resolve a room alias to a room id (returns input if already an id).
     async fn resolve_room(&self, room: &str) -> Result<String, String> {
         if room.starts_with('!') {
@@ -230,16 +268,53 @@ impl Backend for MatrixBackend {
             tokio::select! {
                 ev = ctx.inbound.recv() => {
                     let Ok(ev) = ev else { continue };
-                    let line = match ev.kind {
+                    match ev.kind {
                         crate::events::RoomEventKind::Join => {
-                            format!("[mesh] {} joined the room", ev.key)
+                            let line = format!("[mesh] {} joined the room", ev.key);
+                            if let Err(e) = mx.send_text(&room_id, &line).await {
+                                eprintln!("[matrix backend] send failed: {e}");
+                            }
                         }
                         crate::events::RoomEventKind::Message => {
-                            format!("[mesh] {}: {}", ev.key, ev.text)
+                            let line = format!("[mesh] {}: {}", ev.key, ev.text);
+                            if let Err(e) = mx.send_text(&room_id, &line).await {
+                                eprintln!("[matrix backend] send failed: {e}");
+                            }
                         }
-                    };
-                    if let Err(e) = mx.send_text(&room_id, &line).await {
-                        eprintln!("[matrix backend] send failed: {e}");
+                        crate::events::RoomEventKind::ChanText => {}
+                        crate::events::RoomEventKind::Clip => {
+                            // Completed mesh voice clip -> WAV attachment.
+                            let Ok(v) = serde_json::from_str::<Value>(&ev.text) else { continue };
+                            let (Some(mode), Some(dur), Some(b64)) = (
+                                v["mode"].as_u64(),
+                                v["dur_secs"].as_u64(),
+                                v["wav_b64"].as_str(),
+                            ) else { continue };
+                            let Some(wav) = crate::media::b64_decode(b64) else { continue };
+                            let filename = format!("mesh-voice-{}.wav", v["sid"].as_str().unwrap_or("clip"));
+                            match mx.upload(&wav, &filename, "audio/wav").await {
+                                Ok(mxc) => {
+                                    let txn = format!("b{}", std::time::SystemTime::now()
+                                        .duration_since(std::time::UNIX_EPOCH).unwrap().as_millis());
+                                    let body = format!("[mesh] voice clip ({dur}s, codec2 mode {mode})");
+                                    if let Err(e) = mx.put(
+                                        &format!("/rooms/{room_id}/send/m.room.message/{txn}"),
+                                        &json!({
+                                            "msgtype": "m.audio",
+                                            "body": body,
+                                            "url": mxc,
+                                            "info": { "mimetype": "audio/wav" }
+                                        }),
+                                    ).await {
+                                        eprintln!("[matrix backend] clip send failed: {e}");
+                                    }
+                                }
+                                Err(e) => {
+                                    eprintln!("[matrix backend] clip upload failed: {e}");
+                                    let _ = mx.send_text(&room_id, &format!("[mesh] voice clip ({dur}s) (upload failed)")).await;
+                                }
+                            }
+                        }
                     }
                 }
                 cmd = ctx.cmd_rx.recv() => {
@@ -293,6 +368,18 @@ impl Backend for MatrixBackend {
                         let Some(body) = ev["content"]["body"].as_str() else { continue };
                         // localpart of the sender is the backend identity
                         let uid = sender.trim_start_matches('@').split(':').next().unwrap_or(sender);
+                        let msgtype = ev["content"]["msgtype"].as_str().unwrap_or("m.text");
+                        let mime = ev["content"]["info"]["mimetype"].as_str().unwrap_or("");
+                        let is_audio = msgtype == "m.audio"
+                            || (msgtype == "m.file" && mime.starts_with("audio/"));
+                        if is_audio {
+                            if let Some(mxc) = ev["content"]["url"].as_str() {
+                                if mxc.starts_with("mxc://") {
+                                    handle_voice_in(&mx, &ctx, &room_id, uid, mxc).await;
+                                    continue;
+                                }
+                            }
+                        }
                         if let Err(reason) = ctx.egress.submit(crate::events::OutboundMessage {
                             backend: "matrix".into(),
                             backend_uid: uid.to_string(),
@@ -306,4 +393,55 @@ impl Backend for MatrixBackend {
             }
         }
     }
+}
+
+/// Matrix audio attachment -> transcode to codec2-1200 -> policy + RF flood.
+async fn handle_voice_in(
+    mx: &Mx,
+    ctx: &crate::backends::BackendCtx,
+    room_id: &str,
+    uid: &str,
+    mxc: &str,
+) {
+    let chan = std::env::var("BEARDEN_VOICE_CHAN").unwrap_or_default();
+    let result = async {
+        let bytes = mx.download(mxc).await.map_err(|e| format!("download failed: {e}"))?;
+        let c2 = crate::media::transcode_to_c2(&bytes)
+            .ok_or_else(|| "transcode failed (is it audio?)".to_string())?;
+        ctx.egress
+            .submit_voice(
+                crate::events::OutboundMessage {
+                    backend: "matrix".into(),
+                    backend_uid: uid.to_string(),
+                    display_name: uid.to_string(),
+                    text: String::new(),
+                },
+                &c2,
+                &chan,
+            )
+            .await
+            .map(|(sid, n, eta)| format!("sid {sid:08x}, {n} packets, ~{eta}s airtime"))
+    }
+    .await;
+    match result {
+        Ok(info) => {
+            let _ = mx.send_text(room_id, &format!("{uid}: voice clip sent to mesh ({info})")).await;
+        }
+        Err(reason) => {
+            let _ = mx.send_text(room_id, &format!("{uid}: voice clip not sent ({reason})")).await;
+        }
+    }
+}
+
+fn urlencode(s: &str) -> String {
+    let mut out = String::new();
+    for b in s.bytes() {
+        match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                out.push(b as char)
+            }
+            _ => out.push_str(&format!("%{b:02X}")),
+        }
+    }
+    out
 }

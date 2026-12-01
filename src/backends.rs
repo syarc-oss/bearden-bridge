@@ -24,6 +24,7 @@ pub struct BackendCtx {
 pub struct Egress {
     pub store: Arc<Store>,
     pub serial: Arc<SerialLink>,
+    pub media: Arc<crate::media::MediaManager>,
 }
 
 impl Egress {
@@ -39,6 +40,44 @@ impl Egress {
         self.serial
             .post(&staged)
             .map_err(|e| format!("radio error: {e}"))
+    }
+
+    /// Voice-clip variant of `submit`: same policy gate + logging, then
+    /// floods the (already codec2-encoded) clip on `chan` instead of posting
+    /// room text. Returns Ok((sid, packets, eta_secs)) once flooding started.
+    pub async fn submit_voice(
+        &self,
+        msg: OutboundMessage,
+        c2: &[u8],
+        chan: &str,
+    ) -> Result<(u32, usize, u64), String> {
+        let secs = (c2.len() as f64 / 150.0).round() as u64;
+        let marker = format!("[voice clip {secs}s]");
+        let staged = self
+            .store
+            .check_outbound(&msg.backend, &msg.backend_uid, &msg.display_name, &marker)?;
+        self.store
+            .log_event("rf_out", &msg.display_name, &format!("{staged} {marker}"));
+        self.store.remember_injected(&staged);
+        let (sid, packets) =
+            crate::media::MediaManager::chunk_outbound(c2, 1).ok_or("clip too large")?;
+        let n = packets.len();
+        self.media.record_outbound(sid, &packets); // enables 0x72 fetch answers
+        let dur = (c2.len() as u64 * 8 / 1200).max(1) as u32;
+        let announce = crate::media::announce_for(1, sid, n, dur);
+        self.media.register_envelope(&announce, chan); // self-register total for echoes
+        crate::media::flood_prepared(
+            self.serial.clone(),
+            self.store.clone(),
+            sid,
+            &packets,
+            c2.len(),
+            1,
+            chan,
+            0,
+        )
+        .await
+        .ok_or_else(|| "radio error: flood failed".to_string())
     }
 }
 
@@ -60,6 +99,8 @@ impl Backend for LogBackend {
                 match ev.kind {
                     crate::events::RoomEventKind::Message => "msg",
                     crate::events::RoomEventKind::Join => "join",
+                    crate::events::RoomEventKind::Clip => "clip",
+                    crate::events::RoomEventKind::ChanText => "chantext",
                 },
                 ev.key,
                 ev.text

@@ -30,6 +30,20 @@ Enable on both bridges (env; see src/tunnel_backend.rs for the full list):
     BEARDEN_TUNNEL_TAG=US            # peer sets AU
     BEARDEN_TUNNEL_PEER_TAG=AU
 
+### Tunnel rooms
+
+The two meshes do not need the same channel name. Each den names the tunnel
+after its own room (console: **Tunnel rooms**, or `BEARDEN_TUNNEL_LOCAL_CHAN` /
+`BEARDEN_TUNNEL_PEER_CHAN`, or the `local_chan` / `peer_chan` fields of
+`POST /tunnel/config`): "This den's room" is the local channel whose mesh text
+is relayed and where the peer's text and clips are posted; "Peer den's room"
+is what the far side calls it. A TAC or emergency-response group can keep its
+own name. An older config with only `chan` uses it for both. Either name
+empty turns channel-text relay off (clip transfer keeps working).
+
+The console's **Send to mesh** panel has a channel selector (default room,
+or any provisioned channel); `POST /send` takes an optional `chan`.
+
 Routes: `POST /tunnel/ingest` and `GET /tunnel/peek?since=<id>` (peer,
 token-authed), `GET /tunnel/status`, `POST /tunnel/flush` (admin token).
 E2E test with two instances over PTYs: `python3 tools/tunnel_test.py`.

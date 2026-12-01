@@ -61,7 +61,7 @@ impl Backend for XmppBackend {
         loop {
             // Set on (re)join: the MUC server replays recent history right
             // after we join, which would otherwise be re-transmitted to RF as
-            // fresh messages (the user1 30-minute repeat loop). Suppress
+            // fresh messages (the pakled 30-minute repeat loop). Suppress
             // room messages during that burst window.
             let mut suppress_room_msgs_until: Option<std::time::Instant> = Some(
                 std::time::Instant::now() + std::time::Duration::from_secs(8),
@@ -69,15 +69,32 @@ impl Backend for XmppBackend {
             tokio::select! {
                 ev = ctx.inbound.recv() => {
                     let Ok(ev) = ev else { continue };
-                    let line = match ev.kind {
+                    match ev.kind {
                         crate::events::RoomEventKind::Join => {
-                            format!("[mesh] {} joined the room", ev.key)
+                            let line = format!("[mesh] {} joined the room", ev.key);
+                            agent.send_room_message(RoomMessageSettings::new(room.clone(), &line)).await;
                         }
                         crate::events::RoomEventKind::Message => {
-                            format!("[mesh] {}: {}", ev.key, ev.text)
+                            let line = format!("[mesh] {}: {}", ev.key, ev.text);
+                            agent.send_room_message(RoomMessageSettings::new(room.clone(), &line)).await;
                         }
-                    };
-                    agent.send_room_message(RoomMessageSettings::new(room.clone(), &line)).await;
+                        crate::events::RoomEventKind::ChanText => {}
+                        crate::events::RoomEventKind::Clip => {
+                            // Completed mesh voice clip -> room notice (+ URL
+                            // when BEARDEN_PUBLIC_CLIPS=1 enables /clip/{name}).
+                            let Ok(v) = serde_json::from_str::<serde_json::Value>(&ev.text) else { continue };
+                            let Some(dur) = v["dur_secs"].as_u64() else { continue };
+                            let mut line = format!("[mesh] voice clip ({dur}s)");
+                            if std::env::var("BEARDEN_PUBLIC_CLIPS").ok().as_deref() == Some("1") {
+                                if let Some(sid) = v["sid"].as_str() {
+                                    let base = std::env::var("BEARDEN_PUBLIC_URL")
+                                        .unwrap_or_else(|_| "http://127.0.0.1:8095".into());
+                                    line.push_str(&format!(" {base}/clip/{sid}_voice.wav"));
+                                }
+                            }
+                            agent.send_room_message(RoomMessageSettings::new(room.clone(), &line)).await;
+                        }
+                    }
                 }
                 cmd = ctx.cmd_rx.recv() => {
                     let Ok(cmd) = cmd else { continue };
@@ -134,6 +151,17 @@ impl Backend for XmppBackend {
                                         }
                                     }
                                     let name = nick.to_string();
+                                    // Bare http(s) URL as the whole body ->
+                                    // fetch; if audio, transcode + flood as a
+                                    // voice clip instead of posting the URL text.
+                                    let trimmed = body.trim();
+                                    if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
+                                        if !trimmed.contains(' ') {
+                                            if handle_voice_url(&ctx, room.clone(), &name, trimmed, &mut agent).await {
+                                                continue;
+                                            }
+                                        }
+                                    }
                                     if let Err(reason) = ctx.egress.submit(crate::events::OutboundMessage {
                                         backend: "xmpp".into(),
                                         backend_uid: name.clone(),
@@ -156,4 +184,81 @@ impl Backend for XmppBackend {
             }
         }
     }
+}
+
+/// Fetch a bare URL; if it is audio, transcode to codec2 and flood it.
+/// Returns true when the message was handled as a voice clip.
+async fn handle_voice_url(
+    ctx: &crate::backends::BackendCtx,
+    room: BareJid,
+    name: &str,
+    url: &str,
+    agent: &mut Agent,
+) -> bool {
+    let chan = std::env::var("BEARDEN_VOICE_CHAN").unwrap_or_default();
+    let http = match reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(60))
+        .build()
+    {
+        Ok(c) => c,
+        Err(_) => return false,
+    };
+    let resp = match http.get(url).send().await {
+        Ok(r) => r,
+        Err(_) => return false,
+    };
+    let mime = resp
+        .headers()
+        .get(reqwest::header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+        .to_string();
+    if !mime.starts_with("audio/") {
+        return false; // let the normal text path post the URL
+    }
+    let bytes = match resp.bytes().await {
+        Ok(b) => b.to_vec(),
+        Err(_) => return false,
+    };
+    let Some(c2) = crate::media::transcode_to_c2(&bytes) else {
+        agent
+            .send_room_message(RoomMessageSettings::new(
+                room,
+                &format!("{name}: voice clip not sent (transcode failed)"),
+            ))
+            .await;
+        return true;
+    };
+    match ctx
+        .egress
+        .submit_voice(
+            crate::events::OutboundMessage {
+                backend: "xmpp".into(),
+                backend_uid: name.to_string(),
+                display_name: name.to_string(),
+                text: String::new(),
+            },
+            &c2,
+            &chan,
+        )
+        .await
+    {
+        Ok((sid, n, eta)) => {
+            agent
+                .send_room_message(RoomMessageSettings::new(
+                    room,
+                    &format!("{name}: voice clip sent to mesh (sid {sid:08x}, {n} packets, ~{eta}s airtime)"),
+                ))
+                .await;
+        }
+        Err(reason) => {
+            agent
+                .send_room_message(RoomMessageSettings::new(
+                    room,
+                    &format!("{name}: voice clip not sent ({reason})"),
+                ))
+                .await;
+        }
+    }
+    true
 }

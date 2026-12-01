@@ -3,6 +3,32 @@
 
 use serde::{Deserialize, Serialize};
 
+/// Bridge channel word: a user-provisioned channel name from the
+/// room-server firmware. Legacy firmware sent a numeric index, which has
+/// no meaning anymore and maps to "?" (unknown).
+fn deserialize_ch<'de, D>(d: D) -> Result<String, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    struct V;
+    impl<'de> serde::de::Visitor<'de> for V {
+        type Value = String;
+        fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+            f.write_str("channel word or index")
+        }
+        fn visit_str<E: serde::de::Error>(self, v: &str) -> Result<String, E> {
+            Ok(v.to_string())
+        }
+        fn visit_i64<E: serde::de::Error>(self, _v: i64) -> Result<String, E> {
+            Ok("?".into())
+        }
+        fn visit_u64<E: serde::de::Error>(self, v: u64) -> Result<String, E> {
+            self.visit_i64(v as i64)
+        }
+    }
+    d.deserialize_any(V)
+}
+
 /// One `BRIDGE {...}` line emitted by the patched room server firmware.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct BridgeLine {
@@ -21,13 +47,16 @@ pub struct BridgeLine {
     pub b64: String,
     #[serde(default)]
     pub snr: i32,
-    /// Bridge channel index: 0=bears, 1=public, 2=bears2 (-1 unknown).
-    #[serde(default = "default_ch")]
-    pub ch: i64,
+    /// Channel name (user-provisioned; "?" unknown/legacy numeric).
+    #[serde(default, deserialize_with = "deserialize_ch")]
+    pub ch: String,
 }
 
-fn default_ch() -> i64 {
-    -1
+impl BridgeLine {
+    /// Raw channel name ("" or "?" means unknown).
+    pub fn chan(&self) -> &str {
+        &self.ch
+    }
 }
 
 /// Mesh-side room event, after filtering (system echoes dropped).
@@ -45,6 +74,11 @@ pub struct RoomEvent {
 pub enum RoomEventKind {
     Message,
     Join,
+    /// Completed voice clip; `text` carries JSON {sid, mode, dur_secs, wav_b64, chan}.
+    Clip,
+    /// Channel text on the shared room channel (not media announces);
+    /// `key` carries the channel name.
+    ChanText,
 }
 
 /// A message accepted from a backend, awaiting policy + RF egress.
